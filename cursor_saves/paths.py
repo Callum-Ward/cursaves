@@ -244,12 +244,11 @@ def list_all_workspaces() -> list[dict]:
     return workspaces
 
 
-def get_global_composer_headers() -> list[dict]:
-    """Read the central composer.composerHeaders from the global DB.
+def get_global_composer_headers(include_subagents: bool = False) -> list[dict]:
+    """Read the central composer headers from the global DB.
 
-    Returns the allComposers list from composer.composerHeaders in the
-    global DB's ItemTable. In Cursor 3.0+ this is the authoritative
-    index of all chats, each tagged with a workspaceIdentifier.
+    On Cursor 3.32+/3.35+, reads the composerHeaders SQLite table.
+    Falls back to ItemTable["composer.composerHeaders"] on pre-3.32 DBs.
 
     Returns an empty list if not present (pre-3.0 Cursor).
     """
@@ -260,9 +259,15 @@ def get_global_composer_headers() -> list[dict]:
         return []
     try:
         with db.CursorDB(global_db) as cdb:
-            headers = cdb.get_json("composer.composerHeaders", table="ItemTable")
-            if headers and isinstance(headers, dict):
-                return headers.get("allComposers", [])
+            if cdb.has_table("composerHeaders"):
+                headers = cdb.get_composer_headers(include_subagents=include_subagents)
+                if headers:
+                    return headers
+                if cdb.get_disk_kv("composer.composerHeaders.migratedToTable"):
+                    return []
+            legacy = cdb.get_json("composer.composerHeaders", table="ItemTable")
+            if legacy and isinstance(legacy, dict):
+                return legacy.get("allComposers", [])
     except Exception:
         pass
     return []
@@ -284,8 +289,7 @@ def _build_global_headers_map() -> dict[str, list[dict]]:
 
     result: dict[str, list[dict]] = {}
     for entry in get_global_composer_headers():
-        wi = entry.get("workspaceIdentifier", {})
-        ws_id = wi.get("id", "")
+        ws_id = (entry.get("workspaceIdentifier") or {}).get("id") or entry.get("workspaceId") or ""
         if ws_id:
             result.setdefault(ws_id, []).append(entry)
     _global_headers_cache = result
