@@ -103,17 +103,35 @@ def get_workspace_conversations(
                         all_conversations.append({
                             "composerId": cid,
                             "name": cd.get("name", ""),
-                            "createdAt": cd.get("createdAt", 0),
-                            "lastUpdatedAt": cd.get("lastUpdatedAt", 0),
+                            "createdAt": cd.get("createdAt") or 0,
+                            "lastUpdatedAt": cd.get("lastUpdatedAt"),
                             "unifiedMode": cd.get("unifiedMode", "agent"),
                             "forceMode": cd.get("forceMode", ""),
                             "_workspaceDir": ws_dir_str,
                         })
 
     all_conversations.sort(
-        key=lambda c: c.get("createdAt", 0), reverse=True
+        key=lambda c: c.get("lastUpdatedAt") or c.get("createdAt") or 0, reverse=True
     )
     return all_conversations
+
+
+def get_conv_headers(
+    composer_id: str,
+    _cdb: Optional[db.CursorDB] = None,
+) -> dict[str, list[dict]]:
+    """Fetch sharded composerConvHeaders chunks for a conversation."""
+    own_cdb = _cdb is None
+    if own_cdb:
+        global_db = paths.get_global_db_path()
+        if not global_db.exists():
+            return {}
+        _cdb = db.CursorDB(global_db)
+    try:
+        return _cdb.get_conv_header_chunks(composer_id)
+    finally:
+        if own_cdb:
+            _cdb.close()
 
 
 def get_conversation_data(composer_id: str) -> Optional[dict]:
@@ -258,15 +276,17 @@ def list_conversations(
 
             msg_count = 0
             conv_data = cdb.get_json(f"composerData:{composer_id}")
-            if conv_data:
-                headers = conv_data.get("fullConversationHeadersOnly", [])
-                msg_count = len(headers)
+            conv_headers = cdb.get_conv_header_chunks(composer_id)
+            if conv_data or conv_headers:
+                msg_count = db.get_conversation_message_count(conv_data, conv_headers)
 
             results.append({
                 "id": composer_id,
                 "name": c.get("name", "Untitled"),
-                "date": format_timestamp(c.get("createdAt", 0)),
-                "lastUpdated": format_timestamp(c.get("lastUpdatedAt", c.get("createdAt", 0))),
+                "date": format_timestamp(c.get("createdAt") or 0),
+                "lastUpdated": format_timestamp(
+                    c.get("lastUpdatedAt") or c.get("createdAt") or 0
+                ),
                 "mode": c.get("unifiedMode", c.get("forceMode", "unknown")),
                 "messageCount": msg_count,
             })
@@ -469,6 +489,8 @@ def export_conversation(
         # agent loop fails with "Blob not found" when continuing the chat.
         agent_blobs = _extract_agent_blobs(conv_data, _cdb)
 
+        conv_headers = _cdb.get_conv_header_chunks(composer_id)
+
         snapshot = {
             "version": 3,
             "exportedAt": datetime.now(timezone.utc).isoformat(),
@@ -485,6 +507,8 @@ def export_conversation(
             "transcript": get_transcript(project_path, composer_id),
             "messageContexts": contexts,
         }
+        if conv_headers:
+            snapshot["convHeaders"] = conv_headers
 
         return snapshot
     finally:
@@ -576,7 +600,7 @@ def save_snapshot(snapshot: dict, snapshots_dir: Path) -> Path:
     meta = {
         "composerId": composer_id,
         "name": cd.get("name"),
-        "messageCount": len(cd.get("fullConversationHeadersOnly", [])),
+        "messageCount": db.get_conversation_message_count(cd, snapshot.get("convHeaders")),
         "exportedAt": snapshot.get("exportedAt"),
         "sourceMachine": snapshot.get("sourceMachine"),
         "sourceHost": snapshot.get("sourceHost"),
