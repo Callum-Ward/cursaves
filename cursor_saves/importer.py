@@ -1,8 +1,10 @@
 """Import operations -- writes to Cursor's databases with safety checks."""
 
 import gzip
+import hashlib
 import json
 import os
+import platform
 import subprocess
 import sys
 import uuid
@@ -82,7 +84,7 @@ def read_snapshot_meta(snapshot_path: Path) -> dict:
         return {
             "composerId": data.get("composerId"),
             "name": cd.get("name"),
-            "messageCount": len(cd.get("fullConversationHeadersOnly", [])),
+            "messageCount": db.get_conversation_message_count(cd, data.get("convHeaders")),
             "exportedAt": data.get("exportedAt"),
             "sourceMachine": data.get("sourceMachine"),
             "sourceHost": data.get("sourceHost"),
@@ -156,21 +158,38 @@ def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
 def find_or_create_workspace(project_path: str) -> Path:
     """Find an existing workspace dir for the project, or create a new one.
 
+    On Linux, prefers the deterministic MD5 workspace id derived from the
+    project path and inode when that directory already exists.
+
     Returns the workspace directory path.
     """
-    # Check for existing workspace
+    norm_path = os.path.normpath(project_path)
+    expected_ws_id = None
+    if platform.system() == "Linux":
+        try:
+            st = os.stat(norm_path)
+            expected_ws_id = hashlib.md5(
+                (norm_path + str(st.st_ino)).encode("utf-8")
+            ).hexdigest()
+        except OSError:
+            expected_ws_id = None
+
     existing = paths.find_workspace_dirs_for_project(project_path)
     if existing:
-        return existing[0]  # Use the most recent one
+        if expected_ws_id:
+            for ws_dir in existing:
+                if ws_dir.name == expected_ws_id:
+                    return ws_dir
+        return existing[0]
 
     # Create a new workspace directory
     ws_storage = paths.get_workspace_storage_dir()
-    ws_id = uuid.uuid4().hex  # Random 32-char hex ID
+    ws_id = expected_ws_id or uuid.uuid4().hex
     ws_dir = ws_storage / ws_id
     ws_dir.mkdir(parents=True, exist_ok=True)
 
     # Create workspace.json
-    folder_uri = "file://" + os.path.normpath(project_path)
+    folder_uri = "file://" + norm_path
     ws_json = ws_dir / "workspace.json"
     ws_json.write_text(json.dumps({"folder": folder_uri}))
 
@@ -217,6 +236,7 @@ def _check_conflict(
     with db.CursorDB(global_db_path) as cdb:
         local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
         local_data = cdb.get_json(f"composerData:{composer_id}")
+        local_conv_headers = cdb.get_conv_header_chunks(composer_id)
 
     if not local_keys:
         return "new"
@@ -231,12 +251,7 @@ def _check_conflict(
     incoming_only_bubbles = incoming_bubble_ids - local_bubble_ids
 
     # Also compare headers if provided
-    local_header_ids = set()
-    if local_data:
-        local_header_ids = {
-            h.get("bubbleId") for h in local_data.get("fullConversationHeadersOnly", [])
-            if h.get("bubbleId")
-        }
+    local_header_ids = db.get_conversation_header_bubble_ids(local_data, local_conv_headers)
     incoming_only_headers = set()
     if incoming_header_ids:
         incoming_only_headers = incoming_header_ids - local_header_ids
@@ -287,9 +302,10 @@ def import_snapshot(
     target_path = os.path.normpath(target_project_path)
 
     composer_data = snapshot["composerData"]
+    conv_headers = snapshot.get("convHeaders") or {}
+    headers = db.extract_conversation_headers(composer_data, conv_headers)
 
     # Skip empty conversations (new-but-never-used chats)
-    headers = composer_data.get("fullConversationHeadersOnly", [])
     if not headers and not composer_data.get("name"):
         print(f"  Skipping empty conversation {composer_id[:12]}...")
         return True  # Not an error, just nothing to import
@@ -298,6 +314,8 @@ def import_snapshot(
     if source_path and source_path != target_path:
         print(f"  Rewriting paths: {source_path} -> {target_path}")
         composer_data = rewrite_paths(composer_data, source_path, target_path)
+        if conv_headers:
+            conv_headers = rewrite_paths(conv_headers, source_path, target_path)
 
     content_blobs = snapshot.get("contentBlobs", {})
     message_contexts = snapshot.get("messageContexts", {})
@@ -308,20 +326,20 @@ def import_snapshot(
     # ── Conflict check ──────────────────────────────────────────────
     global_db_path = paths.get_global_db_path()
     incoming_bubble_ids = set(bubble_entries.keys())
-    incoming_header_ids = {
-        h.get("bubbleId") for h in headers if h.get("bubbleId")
-    }
+    incoming_header_ids = db.get_conversation_header_bubble_ids(composer_data, conv_headers)
     conflict = _check_conflict(
         global_db_path, composer_id, incoming_bubble_ids, incoming_header_ids,
     )
     chat_name = composer_data.get("name", "Untitled")
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
+    snap_count = db.get_conversation_message_count(composer_data, conv_headers)
 
     if conflict == "local_ahead":
         with db.CursorDB(global_db_path) as cdb:
             ld = cdb.get_json(f"composerData:{composer_id}")
-        local_count = len((ld or {}).get("fullConversationHeadersOnly", []))
-        snap_count = len(headers)
+            local_count = db.get_conversation_message_count(
+                ld, cdb.get_conv_header_chunks(composer_id)
+            )
         print(
             f"  Skipped: \"{chat_name}\" — local has {local_count} msgs, "
             f"snapshot has {snap_count} (local is newer, nothing to import)"
@@ -329,17 +347,70 @@ def import_snapshot(
         return True
 
     if conflict == "identical":
-        print(f"  Skipped: \"{chat_name}\" — already up to date ({len(headers)} msgs)")
+        ws_dir = (
+            target_workspace_dir
+            if target_workspace_dir is not None
+            else find_or_create_workspace(target_path)
+        )
+        has_headers_table = False
+        if global_db_path.exists():
+            with db.CursorDB(global_db_path) as cdb:
+                has_headers_table = cdb.has_table("composerHeaders")
+        if has_headers_table:
+            is_registered = any(
+                h.get("composerId") == composer_id
+                for h in paths._build_global_headers_map().get(ws_dir.name, [])
+            )
+        else:
+            is_registered = composer_id in paths.get_workspace_composer_ids(
+                ws_dir / "state.vscdb"
+            )
+
+        if not is_registered:
+            if not skip_backup:
+                if global_db_path.exists():
+                    backup_path = db.backup_db(global_db_path)
+                    print(f"  Backed up global DB to {backup_path.name}")
+                ws_db_path = ws_dir / "state.vscdb"
+                if ws_db_path.exists():
+                    backup_path = db.backup_db(ws_db_path)
+                    print(f"  Backed up workspace DB to {backup_path.name}")
+
+            local_data = None
+            if global_db_path.exists():
+                with db.CursorDB(global_db_path) as cdb:
+                    local_data = cdb.get_json(f"composerData:{composer_id}")
+            if not isinstance(local_data, dict):
+                local_data = composer_data
+
+            target_ws_ident = _build_workspace_identifier(ws_dir)
+            if isinstance(local_data, dict):
+                local_data["workspaceIdentifier"] = target_ws_ident
+                write_cdb = db.CursorDB(global_db_path)
+                try:
+                    write_cdb.write_json(f"composerData:{composer_id}", local_data)
+                finally:
+                    write_cdb.close()
+
+            _register_in_workspace(composer_id, local_data or composer_data, ws_dir)
+            print(
+                f"  Re-registered: \"{chat_name}\" in workspace {ws_dir.name} "
+                f"({snap_count} msgs)"
+            )
+            return True
+
+        print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} msgs)")
         return True
 
     if conflict == "new":
-        print(f"  New chat: \"{chat_name}\" ({len(headers)} msgs from {source_label})")
+        print(f"  New chat: \"{chat_name}\" ({snap_count} msgs from {source_label})")
 
     if conflict == "incoming_newer":
         with db.CursorDB(global_db_path) as cdb:
             ld = cdb.get_json(f"composerData:{composer_id}")
-        local_count = len((ld or {}).get("fullConversationHeadersOnly", []))
-        snap_count = len(headers)
+            local_count = db.get_conversation_message_count(
+                ld, cdb.get_conv_header_chunks(composer_id)
+            )
         print(
             f"  Updating: \"{chat_name}\" — local has {local_count} msgs, "
             f"snapshot has {snap_count} from {source_label}"
@@ -361,6 +432,13 @@ def import_snapshot(
             f"            Importing as separate chat: \"{new_name}\""
         )
 
+    # Resolve workspace before writing composerData so workspaceIdentifier is set.
+    if target_workspace_dir is not None:
+        ws_dir = target_workspace_dir
+    else:
+        ws_dir = find_or_create_workspace(target_path)
+    composer_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+
     # ── Step 1: Backup global DB ────────────────────────────────────
     if not skip_backup and global_db_path.exists():
         backup_path = db.backup_db(global_db_path)
@@ -371,6 +449,14 @@ def import_snapshot(
     try:
         # Write the main conversation data
         global_cdb.write_json(f"composerData:{composer_id}", composer_data)
+
+        if conflict == "incoming_newer":
+            global_cdb.delete_keys_by_prefix(f"composerConvHeaders:{composer_id}:")
+        if conv_headers:
+            global_cdb.write_json_batch([
+                (f"composerConvHeaders:{composer_id}:{suffix}", chunk)
+                for suffix, chunk in conv_headers.items()
+            ])
 
         # Write content blobs
         if content_blobs:
@@ -420,10 +506,6 @@ def import_snapshot(
         global_cdb.close()
 
     # ── Step 3: Register conversation in workspace DB ───────────────
-    if target_workspace_dir is not None:
-        ws_dir = target_workspace_dir
-    else:
-        ws_dir = find_or_create_workspace(target_path)
     ws_db_path = ws_dir / "state.vscdb"
 
     if not skip_backup and ws_db_path.exists():
@@ -447,7 +529,7 @@ def import_snapshot(
                 return False
 
         final_name = composer_data.get("name", chat_name)
-        final_msgs = len(written.get("fullConversationHeadersOnly", []))
+        final_msgs = db.get_conversation_message_count(composer_data, conv_headers)
         if conflict == "new":
             print(f"  Imported: \"{final_name}\" ({final_msgs} msgs, {len(bubble_entries)} bubbles)")
         elif conflict == "diverged":
@@ -482,17 +564,19 @@ def get_sync_status_for_snapshot(
     """
     if _cdb is not None:
         local_data = _cdb.get_json(f"composerData:{composer_id}")
+        local_conv = _cdb.get_conv_header_chunks(composer_id)
     else:
         global_db_path = paths.get_global_db_path()
         if not global_db_path.exists():
             return "not_local"
         with db.CursorDB(global_db_path) as cdb:
             local_data = cdb.get_json(f"composerData:{composer_id}")
+            local_conv = cdb.get_conv_header_chunks(composer_id)
 
     if not local_data:
         return "not_local"
 
-    local_count = len(local_data.get("fullConversationHeadersOnly", []))
+    local_count = db.get_conversation_message_count(local_data, local_conv)
 
     if local_count == snapshot_msg_count:
         return "up_to_date"
@@ -535,15 +619,17 @@ def get_push_status_for_conversation(
 
     if _cdb is not None:
         local_data = _cdb.get_json(f"composerData:{composer_id}")
+        local_conv = _cdb.get_conv_header_chunks(composer_id)
     else:
         global_db_path = paths.get_global_db_path()
         with db.CursorDB(global_db_path) as cdb:
             local_data = cdb.get_json(f"composerData:{composer_id}")
+            local_conv = cdb.get_conv_header_chunks(composer_id)
 
     if not local_data:
         return "never_pushed"
 
-    local_count = len(local_data.get("fullConversationHeadersOnly", []))
+    local_count = db.get_conversation_message_count(local_data, local_conv)
 
     if local_count == snapshot_count:
         return "up_to_date"
@@ -782,10 +868,14 @@ def import_all_snapshots(
 def _build_composer_header_entry(composer_id: str, composer_data: dict) -> dict:
     """Build a composer header entry suitable for both allComposers and
     composer.composerHeaders."""
-    return {
+    sub_ids = (
+        composer_data.get("subagentComposerIds")
+        or composer_data.get("subComposerIds")
+        or []
+    )
+    entry = {
         "type": "head",
         "composerId": composer_id,
-        "lastUpdatedAt": composer_data.get("lastUpdatedAt", composer_data.get("createdAt", 0)),
         "createdAt": composer_data.get("createdAt", 0),
         "unifiedMode": composer_data.get("unifiedMode", "agent"),
         "forceMode": composer_data.get("forceMode", ""),
@@ -794,15 +884,27 @@ def _build_composer_header_entry(composer_id: str, composer_data: dict) -> dict:
         "totalLinesRemoved": composer_data.get("totalLinesRemoved", 0),
         "filesChangedCount": composer_data.get("filesChangedCount", 0),
         "subtitle": composer_data.get("subtitle", ""),
-        "isArchived": False,
+        "isArchived": bool(composer_data.get("isArchived", False)),
         "isDraft": False,
         "isWorktree": False,
         "isSpec": False,
-        "isBestOfNSubcomposer": False,
-        "numSubComposers": len(composer_data.get("subComposerIds", [])),
+        "isBestOfNSubcomposer": bool(composer_data.get("isBestOfNSubcomposer", False)),
+        "numSubComposers": len(sub_ids),
         "referencedPlans": [],
         "name": composer_data.get("name", "Imported conversation"),
     }
+    last_updated = composer_data.get("lastUpdatedAt")
+    if last_updated is not None:
+        entry["lastUpdatedAt"] = last_updated
+    if "conversationCheckpointLastUpdatedAt" in composer_data:
+        entry["conversationCheckpointLastUpdatedAt"] = composer_data.get(
+            "conversationCheckpointLastUpdatedAt"
+        )
+    if "subagentInfo" in composer_data:
+        entry["subagentInfo"] = composer_data.get("subagentInfo")
+    if "archivedAt" in composer_data:
+        entry["archivedAt"] = composer_data.get("archivedAt")
+    return entry
 
 
 def _build_workspace_identifier(ws_dir: Path) -> dict:
@@ -861,20 +963,33 @@ def _register_in_global_headers(
     global_db_path = paths.get_global_db_path()
     global_cdb = db.CursorDB(global_db_path)
     try:
+        entry = _build_composer_header_entry(composer_id, composer_data)
+        entry["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+
+        if global_cdb.has_table("composerHeaders"):
+            global_cdb.upsert_composer_header(entry, bump_version=True)
+            paths.invalidate_headers_cache()
+            return
+
         headers = global_cdb.get_json("composer.composerHeaders", table="ItemTable")
         if headers is None:
             headers = {"allComposers": []}
 
         all_composers = headers.get("allComposers", [])
-        existing_ids = {c.get("composerId") for c in all_composers}
-
-        if composer_id not in existing_ids:
-            entry = _build_composer_header_entry(composer_id, composer_data)
-            entry["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+        updated = False
+        for existing in all_composers:
+            if existing.get("composerId") == composer_id:
+                existing["workspaceIdentifier"] = entry["workspaceIdentifier"]
+                existing["name"] = entry.get("name")
+                if "lastUpdatedAt" in entry:
+                    existing["lastUpdatedAt"] = entry["lastUpdatedAt"]
+                updated = True
+                break
+        if not updated:
             all_composers.append(entry)
-            headers["allComposers"] = all_composers
-            global_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
-            paths.invalidate_headers_cache()
+        headers["allComposers"] = all_composers
+        global_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
+        paths.invalidate_headers_cache()
     finally:
         global_cdb.close()
 
@@ -928,8 +1043,14 @@ def _register_in_workspace(
 
         ws_cdb.write_json("composer.composerData", existing, table="ItemTable")
 
+        global_db_path = paths.get_global_db_path()
+        global_has_table = False
+        if global_db_path.exists():
+            with db.CursorDB(global_db_path) as global_cdb:
+                global_has_table = global_cdb.has_table("composerHeaders")
+
         # Cursor 3.0+: register in the global headers index
-        if is_migrated:
+        if is_migrated or global_has_table:
             _register_in_global_headers(composer_id, composer_data, ws_dir)
 
         return True
@@ -1006,7 +1127,17 @@ def copy_between_workspaces(
             new_data["composerId"] = new_id
             if needs_rewrite:
                 new_data = rewrite_paths(new_data, source_norm, target_norm)
+            new_data["workspaceIdentifier"] = _build_workspace_identifier(target_ws_dir)
             write_cdb.write_json(f"composerData:{new_id}", new_data)
+
+            conv_headers = read_cdb.get_conv_header_chunks(old_id)
+            if conv_headers:
+                if needs_rewrite:
+                    conv_headers = rewrite_paths(conv_headers, source_norm, target_norm)
+                write_cdb.write_json_batch([
+                    (f"composerConvHeaders:{new_id}:{suffix}", chunk)
+                    for suffix, chunk in conv_headers.items()
+                ])
 
             # Copy bubble entries
             bubble_keys = read_cdb.list_keys(f"bubbleId:{old_id}:")
@@ -1272,14 +1403,25 @@ def doctor_audit() -> dict:
 
     with db.CursorDB(global_db_path) as cdb:
         all_keys = cdb.list_keys("composerData:")
+        conv_counts = cdb.get_all_conv_header_counts()
+        subagent_ids = cdb.get_subagent_composer_ids()
         for key in all_keys:
             cid = key.split(":", 1)[1]
             cd = cdb.get_json(key)
             if not cd:
                 continue
 
+            if cid in subagent_ids or db.is_subagent_composer(cid, cd):
+                continue
+
             name = cd.get("name") or ""
-            msgs = len(cd.get("fullConversationHeadersOnly", []))
+            full = cd.get("fullConversationHeadersOnly") or []
+            if full and conv_counts.get(cid):
+                msgs = db.get_conversation_message_count(
+                    cd, cdb.get_conv_header_chunks(cid)
+                )
+            else:
+                msgs = len(full) or conv_counts.get(cid, 0)
 
             if cid in registered_ids:
                 registered_count += 1
@@ -1298,7 +1440,7 @@ def doctor_audit() -> dict:
                     "name": name or "Untitled",
                     "messageCount": msgs,
                     "createdAt": cd.get("createdAt", 0),
-                    "lastUpdatedAt": cd.get("lastUpdatedAt", 0),
+                    "lastUpdatedAt": cd.get("lastUpdatedAt") or cd.get("createdAt") or 0,
                     "likelyWorkspace": ws_label,
                 })
 
@@ -1485,11 +1627,16 @@ def migrate_to_global_headers(
     # Read the current global headers
     global_cdb = db.CursorDB(global_db_path)
     try:
-        headers = global_cdb.get_json("composer.composerHeaders", table="ItemTable")
+        use_table = global_cdb.has_table("composerHeaders")
+        if use_table:
+            existing_headers = global_cdb.get_composer_headers(include_subagents=True)
+            headers = {"allComposers": existing_headers}
+        else:
+            headers = global_cdb.get_json("composer.composerHeaders", table="ItemTable")
+            if headers is None:
+                headers = {"allComposers": []}
     finally:
         global_cdb.close()
-    if headers is None:
-        headers = {"allComposers": []}
 
     existing_ids = {
         c.get("composerId") for c in headers.get("allComposers", [])
@@ -1561,12 +1708,14 @@ def migrate_to_global_headers(
     # Fetch metadata from global DB for entries that need it, skip empty stubs
     final_entries: list[dict] = []
     with db.CursorDB(global_db_path) as read_cdb:
+        conv_counts = read_cdb.get_all_conv_header_counts()
         for entry, cid, ws_dir, ws_identifier in to_migrate:
             if entry is None:
                 cd = read_cdb.get_json(f"composerData:{cid}")
                 if not cd:
                     continue
-                msgs = len(cd.get("fullConversationHeadersOnly", []))
+                full = cd.get("fullConversationHeadersOnly") or []
+                msgs = len(full) or conv_counts.get(cid, 0)
                 if msgs == 0 and not cd.get("name"):
                     continue
                 entry = _build_composer_header_entry(cid, cd)
@@ -1595,10 +1744,13 @@ def migrate_to_global_headers(
     backup_path = db.backup_db(global_db_path)
     print(f"Backed up global DB to {backup_path.name}")
 
-    headers["allComposers"].extend(final_entries)
     write_cdb = db.CursorDB(global_db_path)
     try:
-        write_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
+        if use_table:
+            write_cdb.upsert_composer_headers_batch(final_entries, bump_version=True)
+        else:
+            headers["allComposers"].extend(final_entries)
+            write_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
     finally:
         write_cdb.close()
     paths.invalidate_headers_cache()
@@ -1675,6 +1827,7 @@ def list_all_chats_with_sizes() -> list[dict]:
         bubble_counts = gcdb.count_keys_by_chat_prefix("bubbleId")
         print("  Counting checkpoint entries...")
         checkpoint_counts = gcdb.count_keys_by_chat_prefix("checkpointId")
+        conv_counts = gcdb.get_all_conv_header_counts()
 
         print("  Reading chat metadata...")
         all_cd_keys = gcdb.list_keys("composerData:")
@@ -1684,7 +1837,13 @@ def list_all_chats_with_sizes() -> list[dict]:
             cd = gcdb.get_json(key)
             if not cd:
                 continue
-            msgs = len(cd.get("fullConversationHeadersOnly", []))
+            full = cd.get("fullConversationHeadersOnly") or []
+            if full and conv_counts.get(cid):
+                msgs = db.get_conversation_message_count(
+                    cd, gcdb.get_conv_header_chunks(cid)
+                )
+            else:
+                msgs = len(full) or conv_counts.get(cid, 0)
             name = cd.get("name", "")
             bubble_count = bubble_counts.get(cid, 0)
             checkpoint_count = checkpoint_counts.get(cid, 0)
@@ -1752,7 +1911,11 @@ def purge_chats(
             keys_deleted += write_cdb.delete_keys_by_prefix(f"bubbleId:{cid}:")
             keys_deleted += write_cdb.delete_keys_by_prefix(f"checkpointId:{cid}:")
             keys_deleted += write_cdb.delete_keys_by_prefix(f"messageRequestContext:{cid}:")
+            keys_deleted += write_cdb.delete_keys_by_prefix(f"composerConvHeaders:{cid}:")
             total_keys += keys_deleted
+
+        if write_cdb.has_table("composerHeaders"):
+            write_cdb.delete_composer_headers(composer_ids, bump_version=True)
 
         # Remove from composer.composerHeaders (global DB, ItemTable)
         headers = write_cdb.get_json("composer.composerHeaders", table="ItemTable")
