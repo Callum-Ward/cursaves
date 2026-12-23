@@ -4,8 +4,132 @@ import json
 import shutil
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
+
+
+def _decode_sqlite_text(val: Any) -> Optional[str]:
+    """Decode a SQLite TEXT/BLOB value to str, or None if it cannot be decoded."""
+    if val is None:
+        return None
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, str):
+        return val
+    return str(val)
+
+
+def is_subagent_composer(composer_id: str, composer_data: Optional[dict] = None) -> bool:
+    """Return True when a composer should be classified as a subagent.
+
+    Matches Cursor 3.32+/3.35+ composerHeaders.isSubagent:
+    0 if isBestOfNSubcomposer is truthy; else 1 if composerId starts with
+    "task-" or subagentInfo.parentComposerId is truthy; else 0.
+    """
+    data = composer_data if isinstance(composer_data, dict) else {}
+    if data.get("isBestOfNSubcomposer"):
+        return False
+    if composer_id.startswith("task-"):
+        return True
+    parent_id = (data.get("subagentInfo") or {}).get("parentComposerId")
+    return bool(parent_id)
+
+
+def extract_conversation_headers(
+    composer_data: Optional[dict],
+    conv_headers: Optional[dict[str, Any]] = None,
+) -> list[dict]:
+    """Combine fullConversationHeadersOnly and sharded composerConvHeaders.
+
+    Keeps only dict items. When both sources are non-empty, deduplicates by
+    bubbleId while preserving first-seen order and keeping dicts without
+    bubbleId.
+    """
+    full: list[dict] = []
+    if isinstance(composer_data, dict):
+        raw_full = composer_data.get("fullConversationHeadersOnly") or []
+        if isinstance(raw_full, list):
+            full = [h for h in raw_full if isinstance(h, dict)]
+
+    sharded: list[dict] = []
+    if isinstance(conv_headers, dict):
+        for suffix in sorted(conv_headers.keys()):
+            chunk = conv_headers[suffix]
+            if isinstance(chunk, list):
+                sharded.extend(h for h in chunk if isinstance(h, dict))
+
+    if full and sharded:
+        seen: set[str] = set()
+        combined: list[dict] = []
+        for header in full + sharded:
+            bubble_id = header.get("bubbleId")
+            if bubble_id:
+                if bubble_id in seen:
+                    continue
+                seen.add(bubble_id)
+            combined.append(header)
+        return combined
+    if full:
+        return full
+    return sharded
+
+
+def get_conversation_message_count(
+    composer_data: Optional[dict],
+    conv_headers: Optional[dict[str, Any]] = None,
+) -> int:
+    """Return the unified conversation header count."""
+    return len(extract_conversation_headers(composer_data, conv_headers))
+
+
+def get_conversation_header_bubble_ids(
+    composer_data: Optional[dict],
+    conv_headers: Optional[dict[str, Any]] = None,
+) -> set[str]:
+    """Return bubble IDs present in the unified conversation headers."""
+    return {
+        h["bubbleId"]
+        for h in extract_conversation_headers(composer_data, conv_headers)
+        if h.get("bubbleId")
+    }
+
+
+def _composer_header_row_values(header_entry: dict) -> Optional[tuple]:
+    """Map a header dict to the 10 composerHeaders column values."""
+    composer_id = header_entry.get("composerId")
+    if not composer_id:
+        return None
+
+    workspace_id = (header_entry.get("workspaceIdentifier") or {}).get("id")
+    created_at = header_entry.get("createdAt")
+    last_updated_at = header_entry.get("lastUpdatedAt")
+    is_archived = 1 if header_entry.get("isArchived") else 0
+    is_subagent = 0 if header_entry.get("isBestOfNSubcomposer") else (
+        1 if is_subagent_composer(composer_id, header_entry) else 0
+    )
+    base = last_updated_at if last_updated_at is not None else (
+        created_at if created_at is not None else 0
+    )
+    if is_archived == 1:
+        recency = max(base, header_entry.get("archivedAt") or 0)
+    else:
+        recency = base
+    checkpoint_at = header_entry.get("conversationCheckpointLastUpdatedAt")
+    subagent_type_name = (header_entry.get("subagentInfo") or {}).get("subagentTypeName") or ""
+    value = json.dumps(header_entry, separators=(",", ":"))
+    return (
+        composer_id,
+        workspace_id,
+        created_at,
+        last_updated_at,
+        is_archived,
+        is_subagent,
+        recency,
+        checkpoint_at,
+        subagent_type_name,
+        value,
+    )
 
 
 class CursorDB:
@@ -157,6 +281,142 @@ class CursorDB:
         except json.JSONDecodeError:
             return None
 
+    def has_table(self, table_name: str) -> bool:
+        """Return True if the named table exists in the database."""
+        conn = self._ensure_read_copy()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            return row is not None
+        except sqlite3.OperationalError:
+            return False
+
+    def get_composer_headers(self, include_subagents: bool = False) -> list[dict]:
+        """Read composer header entries from the composerHeaders table.
+
+        When include_subagents is False, rows with COALESCE(isSubagent, 0) = 0
+        are returned. Results are ordered by recency DESC, composerId ASC.
+        Malformed or non-dict JSON values are skipped.
+        """
+        conn = self._ensure_read_copy()
+        try:
+            if include_subagents:
+                rows = conn.execute(
+                    "SELECT composerId, workspaceId, value FROM composerHeaders "
+                    "ORDER BY recency DESC, composerId ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT composerId, workspaceId, value FROM composerHeaders "
+                    "WHERE COALESCE(isSubagent, 0) = 0 "
+                    "ORDER BY recency DESC, composerId ASC"
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+        headers: list[dict] = []
+        for composer_id, workspace_id, value in rows:
+            raw = _decode_sqlite_text(value)
+            if raw is None:
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault("composerId", composer_id)
+            if workspace_id:
+                wi = entry.get("workspaceIdentifier")
+                if not isinstance(wi, dict):
+                    entry["workspaceIdentifier"] = {"id": workspace_id}
+                elif not wi.get("id"):
+                    wi["id"] = workspace_id
+            headers.append(entry)
+        return headers
+
+    def get_subagent_composer_ids(self) -> set[str]:
+        """Return composer IDs marked isSubagent=1 in composerHeaders."""
+        if not self.has_table("composerHeaders"):
+            return set()
+        conn = self._ensure_read_copy()
+        try:
+            rows = conn.execute(
+                "SELECT composerId FROM composerHeaders "
+                "WHERE COALESCE(isSubagent, 0) = 1"
+            ).fetchall()
+            return {row[0] for row in rows if row[0]}
+        except sqlite3.OperationalError:
+            return set()
+
+    def get_conv_header_chunks(self, composer_id: str) -> dict[str, list[dict]]:
+        """Read sharded composerConvHeaders chunks for one composer.
+
+        Returns {chunk_suffix: parsed_list} for each valid JSON list value.
+        """
+        conn = self._ensure_read_copy()
+        prefix = f"composerConvHeaders:{composer_id}:"
+        result: dict[str, list[dict]] = {}
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ORDER BY key ASC",
+                (prefix + "%",),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+
+        for key, value in rows:
+            raw = _decode_sqlite_text(value)
+            if raw is None:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            suffix = key[len(prefix):] if isinstance(key, str) and key.startswith(prefix) else None
+            if suffix is None:
+                decoded_key = _decode_sqlite_text(key)
+                if not decoded_key or not decoded_key.startswith(prefix):
+                    continue
+                suffix = decoded_key[len(prefix):]
+            result[suffix] = parsed
+        return result
+
+    def get_all_conv_header_counts(self) -> dict[str, int]:
+        """Sum composerConvHeaders list lengths grouped by composer ID."""
+        conn = self._ensure_read_copy()
+        counts: dict[str, int] = {}
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ?",
+                ("composerConvHeaders:%",),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+
+        for key, value in rows:
+            decoded_key = _decode_sqlite_text(key)
+            if not decoded_key or decoded_key.count(":") < 2:
+                continue
+            composer_id = decoded_key.split(":", 1)[1].rsplit(":", 1)[0]
+            if not composer_id:
+                continue
+            raw = _decode_sqlite_text(value)
+            if raw is None:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            counts[composer_id] = counts.get(composer_id, 0) + len(parsed)
+        return counts
+
     # ── Write operations (on original file) ─────────────────────────
 
     def _get_write_conn(self) -> sqlite3.Connection:
@@ -247,6 +507,96 @@ class CursorDB:
         )
         conn.commit()
         return cur.rowcount
+
+    def _bump_composer_headers_version(self, conn: sqlite3.Connection) -> None:
+        """Bump ItemTable composer.composerHeaders.version as a change signal."""
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
+                (
+                    "composer.composerHeaders.version",
+                    f"{int(time.time() * 1000)}-1",
+                ),
+            )
+        except sqlite3.OperationalError:
+            pass
+
+    def upsert_composer_header(self, header_entry: dict, *, bump_version: bool = True) -> None:
+        """Insert or update a single composerHeaders row."""
+        self.upsert_composer_headers_batch([header_entry], bump_version=bump_version)
+
+    def upsert_composer_headers_batch(
+        self, header_entries: list[dict], *, bump_version: bool = True
+    ) -> None:
+        """Insert or update composerHeaders rows in one transaction."""
+        rows = []
+        for entry in header_entries:
+            if not isinstance(entry, dict):
+                continue
+            values = _composer_header_row_values(entry)
+            if values is not None:
+                rows.append(values)
+        if not rows:
+            return
+
+        conn = self._get_write_conn()
+        conn.execute("BEGIN")
+        try:
+            conn.executemany(
+                """
+                INSERT INTO composerHeaders (
+                    composerId, workspaceId, createdAt, lastUpdatedAt, isArchived,
+                    isSubagent, recency, checkpointAt, subagentTypeName, value
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(composerId) DO UPDATE SET
+                    workspaceId = excluded.workspaceId,
+                    createdAt = excluded.createdAt,
+                    lastUpdatedAt = excluded.lastUpdatedAt,
+                    isArchived = excluded.isArchived,
+                    isSubagent = excluded.isSubagent,
+                    recency = excluded.recency,
+                    checkpointAt = excluded.checkpointAt,
+                    subagentTypeName = excluded.subagentTypeName,
+                    value = excluded.value
+                """,
+                rows,
+            )
+            if bump_version:
+                self._bump_composer_headers_version(conn)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def delete_composer_header(self, composer_id: str, *, bump_version: bool = True) -> int:
+        """Delete a single composerHeaders row. Returns the number of rows deleted."""
+        return self.delete_composer_headers([composer_id], bump_version=bump_version)
+
+    def delete_composer_headers(
+        self, composer_ids: list[str], *, bump_version: bool = True
+    ) -> int:
+        """Delete composerHeaders rows in batches of 500. Returns total deleted."""
+        if not composer_ids:
+            return 0
+        conn = self._get_write_conn()
+        conn.execute("BEGIN")
+        try:
+            total = 0
+            for batch_start in range(0, len(composer_ids), 500):
+                batch = composer_ids[batch_start:batch_start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"DELETE FROM composerHeaders WHERE composerId IN ({placeholders})",
+                    batch,
+                )
+                total += cur.rowcount
+            if total > 0 and bump_version:
+                self._bump_composer_headers_version(conn)
+            conn.execute("COMMIT")
+            return total
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 
